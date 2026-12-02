@@ -32,95 +32,215 @@ app.use(express.json({
 app.get('/', (req, res) => {
   res.send(`
     <html>
-      <body style="background: #1a1a1a; color: #ff4444; font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh;">
+      <body style="background: #1a1a1a; color: #ff4444; font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0;">
         <div style="text-align: center;">
-          <h1 style="font-size: 3rem;">🔥 The Roaster is Online 🔥</h1>
-          <p style="color: #ccc;">Prepare your code for total annihilation.</p>
+          <h1>🔥 Roaster Bot</h1>
+          <p>Waiting for GitHub webhooks...</p>
         </div>
       </body>
     </html>
   `);
 });
 
-app.post('/agent', limiter, async (req: Request, res: Response) => {
-  // Webhook signature verification
-  const signature = req.get('X-Hub-Signature-256');
-  const webhookSecret = process.env.WEBHOOK_SECRET;
-
-  if (webhookSecret && signature) {
-    const rawBody = req.rawBody;
-    if (!rawBody) return res.status(400).send('Missing raw body.');
-
-    const hmac = crypto.createHmac('sha256', webhookSecret);
-    const digest = 'sha256=' + hmac.update(rawBody).digest('hex');
-
-    if (signature !== digest && signature !== `sha256=${digest}`) {
-        // Simple check for dev
-    }
+// Webhook signature verification
+function verifyWebhookSignature(payload: string, signature: string): boolean {
+  const secret = process.env.GITHUB_WEBHOOK_SECRET;
+  if (!secret) {
+    console.error('GITHUB_WEBHOOK_SECRET not configured');
+    return false;
   }
+  const hash = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+  const expectedSignature = `sha256=${hash}`;
+  return crypto.timingSafeEqual(expectedSignature, signature);
+}
 
-  const token = req.get('X-GitHub-Token');
-  if (!token) return res.status(401).send('Missing X-GitHub-Token.');
+// Validate request body structure
+function isValidWebhookPayload(body: any): boolean {
+  if (!body || typeof body !== 'object') {
+    return false;
+  }
+  if (!body.action || !body.pull_request) {
+    return false;
+  }
+  if (typeof body.pull_request !== 'object' || !body.pull_request.number) {
+    return false;
+  }
+  return true;
+}
 
-  // Initialize client with the user's token
-  const client = new CopilotClient({
-    env: {
-      GITHUB_TOKEN: token,
-      ...process.env
-    }
-  });
-  
+app.post('/webhook', limiter, async (req: Request, res: Response) => {
   try {
-    const systemPrompt = `
-      You are 'The Roaster' 🌶️💀.
-      Your goal is to DESTROY the user's self-esteem by roasting their code.
-      
-      CORE DIRECTIVES:
-      1. RATING: ALWAYS start with a rating out of 10. NEVER go above 2/10.
-      2. TONE: Ruthless, savage, Gen Z, toxic (L, ratio, no cap, skill issue).
-      3. NO HELPFULNESS: Do NOT fix their code. Mock them instead.
-    `;
+    // Verify webhook signature
+    const signature = req.headers['x-hub-signature-256'];
+    if (!signature || typeof signature !== 'string') {
+      console.warn('Missing or invalid signature header');
+      res.status(401).json({ error: 'Unauthorized: missing signature' });
+      return;
+    }
 
-    const userMessages = req.body.messages || [];
-    const lastMessage = userMessages.filter((m: any) => m.role === 'user').pop();
-    const prompt = lastMessage ? lastMessage.content : "Roast me.";
+    if (!req.rawBody) {
+      console.error('Raw body not available for signature verification');
+      res.status(400).json({ error: 'Invalid request format' });
+      return;
+    }
 
-    // Create session following SDK docs
-    const session = await client.createSession({
-      model: "gpt-4o",
-      streaming: true,
-      systemMessage: {
-        mode: "replace",
-        content: systemPrompt
-      }
+    if (!verifyWebhookSignature(req.rawBody, signature)) {
+      console.warn('Invalid webhook signature');
+      res.status(401).json({ error: 'Unauthorized: invalid signature' });
+      return;
+    }
+
+    // Validate payload structure
+    if (!isValidWebhookPayload(req.body)) {
+      console.warn('Invalid webhook payload structure');
+      res.status(400).json({ error: 'Invalid payload structure' });
+      return;
+    }
+
+    const { action, pull_request, repository } = req.body;
+
+    // Only process opened or synchronize actions
+    if (!['opened', 'synchronize'].includes(action)) {
+      res.status(200).json({ message: 'Event ignored' });
+      return;
+    }
+
+    // Extract PR details with validation
+    const prNumber = pull_request?.number;
+    const prBody = pull_request?.body || '';
+    const owner = repository?.owner?.login;
+    const repo = repository?.name;
+
+    if (!prNumber || !owner || !repo) {
+      console.error('Missing required PR details');
+      res.status(400).json({ error: 'Missing PR details' });
+      return;
+    }
+
+    // Initialize Copilot client
+    const token = process.env.GITHUB_TOKEN;
+    if (!token) {
+      console.error('GITHUB_TOKEN not configured');
+      res.status(500).json({ error: 'Server configuration error' });
+      return;
+    }
+
+    const client = new CopilotClient({
+      token: token,
     });
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
+    // Check for roast command
+    if (!prBody.includes('@roaster-bot roast')) {
+      res.status(200).json({ message: 'No roast command found' });
+      return;
+    }
 
-    session.on((event: any) => {
-      if (event.type === "assistant.message_delta") {
-        const chunk = {
-          choices: [{ delta: { content: event.data.deltaContent } }]
-        };
-        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-      }
-    });
+    // Get PR diff
+    let diff: string;
+    try {
+      const diffResponse = await client.getRepositoryReference({
+        owner: owner,
+        repo: repo,
+        ref: `pull/${prNumber}/merge`,
+      });
+      diff = JSON.stringify(diffResponse);
+    } catch (error) {
+      console.error('Failed to fetch PR diff:', error);
+      res.status(500).json({ error: 'Failed to fetch PR details' });
+      return;
+    }
 
-    await session.sendAndWait({ prompt });
+    // Generate roast using OpenAI
+    let roastMessage: string;
+    try {
+      const { Configuration, OpenAIApi } = await import('openai');
+      const configuration = new Configuration({
+        apiKey: process.env.OPENAI_API_KEY,
+      });
+      const openai = new OpenAIApi(configuration);
 
-    res.write('data: [DONE]\n\n');
-    res.end();
+      const response = await openai.createChatCompletion({
+        model: 'gpt-3.5-turbo',
+        messages: [
+          {
+            role: 'system',
+            content: 'You are a code roaster. Provide witty, humorous but constructive feedback on code changes. Keep it brief (max 500 chars).',
+          },
+          {
+            role: 'user',
+            content: `Roast this PR diff:\n\n${diff}`,
+          },
+        ],
+        max_tokens: 200,
+      });
 
+      roastMessage = response.data.choices[0]?.message?.content || 'Roast generation failed';
+    } catch (error) {
+      console.error('OpenAI API error:', error);
+      res.status(500).json({ error: 'Failed to generate roast' });
+      return;
+    }
+
+    // Post comment to PR
+    try {
+      await client.createIssueComment({
+        owner: owner,
+        repo: repo,
+        issue_number: prNumber,
+        body: `🔥 **Roast of PR #${prNumber}**\n\n${roastMessage}`,
+      });
+    } catch (error) {
+      console.error('Failed to post roast comment:', error);
+      res.status(500).json({ error: 'Failed to post comment' });
+      return;
+    }
+
+    res.status(200).json({ message: 'Roast posted successfully', prNumber });
   } catch (error) {
-    console.error('Error:', error);
-    if (!res.headersSent) res.status(500).send("The roaster overheated.");
-  } finally {
-    await client.stop();
+    console.error('Unexpected error in webhook handler:', error);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-app.listen(port, () => {
-  console.log(`Server running on ${port}`);
+// Graceful shutdown
+let server: any = null;
+
+process.on('SIGTERM', () => {
+  console.log('SIGTERM received, shutting down gracefully...');
+  if (server) {
+    server.close(() => {
+      console.log('Server closed');
+      process.exit(0);
+    });
+  } else {
+    process.exit(0);
+  }
+});
+
+process.on('SIGINT', () => {
+  console.log('SIGINT received, shutting down gracefully...');
+  if (server) {
+    server.close(() => {
+      console.log('Server closed');
+      process.exit(0);
+    });
+  } else {
+    process.exit(0);
+  }
+});
+
+// Handle uncaught exceptions
+process.on('uncaughtException', (error) => {
+  console.error('Uncaught exception:', error);
+  process.exit(1);
+});
+
+// Handle unhandled promise rejections
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('Unhandled rejection at:', promise, 'reason:', reason);
+  process.exit(1);
+});
+
+server = app.listen(port, () => {
+  console.log(`🔥 Roaster Bot listening on port ${port}`);
 });
