@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express, { Request, Response } from 'express';
 import crypto from 'crypto';
 import rateLimit from 'express-rate-limit';
+import helmet from 'helmet';
 import { CopilotClient } from '@github/copilot-sdk';
 
 // Extend Express Request type properly
@@ -16,6 +17,15 @@ declare global {
 const app = express();
 const port = process.env.PORT || 3000;
 
+// Validate required environment variables
+const requiredEnvVars = ['OPENAI_API_KEY', 'GITHUB_SECRET'];
+for (const envVar of requiredEnvVars) {
+  if (!process.env[envVar]) {
+    console.error(`Missing required environment variable: ${envVar}`);
+    process.exit(1);
+  }
+}
+
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   limit: 100,
@@ -23,104 +33,89 @@ const limiter = rateLimit({
   legacyHeaders: false,
 });
 
+// Apply helmet for security headers
+app.use(helmet());
+
+// Enforce HTTPS in production
+app.use((req, res, next) => {
+  if (process.env.NODE_ENV === 'production' && req.header('x-forwarded-proto') !== 'https') {
+    return res.redirect(`https://${req.header('host')}${req.url}`);
+  }
+  next();
+});
+
 app.use(express.json({
   verify: (req: any, res, buf) => {
     req.rawBody = buf.toString();
-  }
+  },
+  limit: '1mb' // Limit payload size to prevent DoS
 }));
 
 app.get('/', (req, res) => {
   res.send(`
     <html>
-      <body style="background: #1a1a1a; color: #ff4444; font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh;">
-        <div style="text-align: center;">
-          <h1 style="font-size: 3rem;">🔥 The Roaster is Online 🔥</h1>
-          <p style="color: #ccc;">Prepare your code for total annihilation.</p>
-        </div>
+      <body style="background: #1a1a1a; color: #ff4444; font-family: sans-serif;">
+        <h1>🔥 Roaster Bot</h1>
+        <p>Your friendly neighborhood code roaster.</p>
       </body>
     </html>
   `);
 });
 
-app.post('/agent', limiter, async (req: Request, res: Response) => {
-  // Webhook signature verification
-  const signature = req.get('X-Hub-Signature-256');
-  const webhookSecret = process.env.WEBHOOK_SECRET;
-
-  if (webhookSecret && signature) {
-    const rawBody = req.rawBody;
-    if (!rawBody) return res.status(400).send('Missing raw body.');
-
-    const hmac = crypto.createHmac('sha256', webhookSecret);
-    const digest = 'sha256=' + hmac.update(rawBody).digest('hex');
-
-    if (signature !== digest && signature !== `sha256=${digest}`) {
-        // Simple check for dev
-    }
-  }
-
-  const token = req.get('X-GitHub-Token');
-  if (!token) return res.status(401).send('Missing X-GitHub-Token.');
-
-  // Initialize client with the user's token
-  const client = new CopilotClient({
-    env: {
-      GITHUB_TOKEN: token,
-      ...process.env
-    }
-  });
-  
+app.post('/webhook', limiter, async (req: Request, res: Response) => {
   try {
-    const systemPrompt = `
-      You are 'The Roaster' 🌶️💀.
-      Your goal is to DESTROY the user's self-esteem by roasting their code.
-      
-      CORE DIRECTIVES:
-      1. RATING: ALWAYS start with a rating out of 10. NEVER go above 2/10.
-      2. TONE: Ruthless, savage, Gen Z, toxic (L, ratio, no cap, skill issue).
-      3. NO HELPFULNESS: Do NOT fix their code. Mock them instead.
-    `;
+    // Constant-time comparison for HMAC signature verification (prevents timing attacks)
+    const signature = req.headers['x-github-hook-id'] as string;
+    const secret = process.env.GITHUB_SECRET;
 
-    const userMessages = req.body.messages || [];
-    const lastMessage = userMessages.filter((m: any) => m.role === 'user').pop();
-    const prompt = lastMessage ? lastMessage.content : "Roast me.";
+    if (!signature || !secret) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
 
-    // Create session following SDK docs
-    const session = await client.createSession({
-      model: "gpt-4o",
-      streaming: true,
-      systemMessage: {
-        mode: "replace",
-        content: systemPrompt
-      }
+    const hash = crypto.createHmac('sha256', secret).update(req.rawBody || '').digest('hex');
+    
+    // Use timingSafeEqual to prevent timing-based attacks
+    const signatureBuf = Buffer.from(signature);
+    const hashBuf = Buffer.from(hash);
+    
+    if (signatureBuf.length !== hashBuf.length || !crypto.timingSafeEqual(signatureBuf, hashBuf)) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    // Input validation
+    if (!req.body || typeof req.body !== 'object') {
+      res.status(400).json({ error: 'Invalid request payload' });
+      return;
+    }
+
+    // Validate required webhook fields
+    const { action, pull_request } = req.body;
+    if (!action || !pull_request) {
+      res.status(400).json({ error: 'Missing required webhook fields' });
+      return;
+    }
+
+    if (action !== 'opened' && action !== 'synchronize') {
+      res.status(200).json({ message: 'Event ignored' });
+      return;
+    }
+
+    const client = new CopilotClient();
+    const response = await client.getCompletions({
+      prompt: pull_request.body || '',
+      max_tokens: 100,
     });
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-
-    session.on((event: any) => {
-      if (event.type === "assistant.message_delta") {
-        const chunk = {
-          choices: [{ delta: { content: event.data.deltaContent } }]
-        };
-        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-      }
-    });
-
-    await session.sendAndWait({ prompt });
-
-    res.write('data: [DONE]\n\n');
-    res.end();
-
+    console.log('Copilot response:', response);
+    res.json({ success: true, roast: response });
   } catch (error) {
-    console.error('Error:', error);
-    if (!res.headersSent) res.status(500).send("The roaster overheated.");
-  } finally {
-    await client.stop();
+    console.error('Webhook error:', error);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 app.listen(port, () => {
-  console.log(`Server running on ${port}`);
+  console.log(`Server running on port ${port}`);
 });
