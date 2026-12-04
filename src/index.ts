@@ -29,6 +29,45 @@ app.use(express.json({
   }
 }));
 
+// GitHub Webhook HMAC Signature Verification Middleware
+app.use((req: any, res, next) => {
+  // Skip verification for non-webhook routes
+  if (!req.path.includes('/webhook') && !req.path.includes('/api')) {
+    return next();
+  }
+
+  const signature = req.headers['x-hub-signature-256'];
+  const secret = process.env.GITHUB_WEBHOOK_SECRET;
+
+  // Allow public GET root without verification
+  if (req.method === 'GET' && req.path === '/') {
+    return next();
+  }
+
+  if (req.method === 'POST' && (req.path.includes('/webhook') || req.path === '/api/index')) {
+    if (!signature || !secret) {
+      console.warn('Warning: webhook received without signature header or secret configured');
+      // In production, reject unsigned webhooks
+      if (process.env.NODE_ENV === 'production') {
+        return res.status(401).json({ error: 'Missing webhook signature' });
+      }
+    }
+
+    if (signature && secret && req.rawBody) {
+      const hash = crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex');
+      const expectedSignature = `sha256=${hash}`;
+      
+      // Use timing-safe comparison to prevent timing attacks
+      if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))) {
+        console.warn('Invalid webhook signature received');
+        return res.status(403).json({ error: 'Invalid webhook signature' });
+      }
+    }
+  }
+
+  next();
+});
+
 app.get('/', (req, res) => {
   res.send(`
     <html>
