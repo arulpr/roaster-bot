@@ -15,6 +15,8 @@ declare global {
 
 const app = express();
 const port = process.env.PORT || 3000;
+// Vercel imports the default export as a serverless handler; only start a local listener outside that runtime.
+const isServerlessRuntime = Boolean(process.env.VERCEL);
 
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
